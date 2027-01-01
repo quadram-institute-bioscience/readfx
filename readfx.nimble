@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.9.0"
+version       = "0.10.0"
 author        = "Andreas Wilm and SeqFu team"
 description   = "Parse FASTQ and FASTA files, using Heng Li's Klib"
 license       = "MIT"
@@ -17,6 +17,7 @@ task test, "run the tests":
   exec "nim c -r tests/utils"
   exec "nim c -r tests/test_roundtrip"
   exec "nim c -r tests/test_no_system_libz"
+  exec "nim c -r tests/test_writer_options"
 
 # DOCUMENTATION
 # ============================================================================
