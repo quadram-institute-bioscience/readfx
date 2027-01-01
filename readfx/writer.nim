@@ -72,7 +72,10 @@ type
     bufferSize*: int
     compressionLevel*: int
     compressionThreads*: int
-    fastaWidth*: int
+    fastaWidth*: int       ## FASTA line width; 0 = no wrapping
+    stripComments*: bool   ## If true, header comments are never written
+    fillQuality*: int      ## Phred score used to synthesize FASTQ qualities for
+                           ## records without quality (FASTA input); -1 = off
     isOpen*: bool
     backend: FastxBackend
     plainFile: File
@@ -174,16 +177,25 @@ proc maybeFlushBuffer(w: var FastxWriter) =
   if w.outputBuffer.len >= w.bufferSize:
     w.flush()
 
-proc appendFastqRecord(dst: var string, record: FQRecord) =
+proc appendQualityOrFill(dst: var string, qualLen, seqLen, fill: int) {.inline.} =
+  ## Append `seqLen` synthetic quality chars when the record has no quality.
+  if qualLen == 0 and fill >= 0:
+    let oldLen = dst.len
+    dst.setLen(oldLen + seqLen)
+    if seqLen > 0:
+      for k in oldLen ..< oldLen + seqLen: dst[k] = chr(fill + 33)
+
+proc appendFastqRecord(dst: var string, record: FQRecord, strip = false, fill = -1) =
   dst.add('@')
   dst.add(record.name)
-  if record.comment.len > 0:
+  if not strip and record.comment.len > 0:
     dst.add(' ')
     dst.add(record.comment)
   dst.add('\n')
   dst.add(record.sequence)
   dst.add("\n+\n")
   dst.add(record.quality)
+  dst.appendQualityOrFill(record.quality.len, record.sequence.len, fill)
   dst.add('\n')
 
 proc appendPtr(dst: var string, p: ptr char, len: int) {.inline.} =
@@ -209,61 +221,87 @@ proc appendWrappedSequencePtr(dst: var string, p: ptr char, len: int, width: int
     dst.add('\n')
     i = j
 
-proc appendFastqRecord(dst: var string, record: FQRecordPtr) =
+proc appendFastqRecord(dst: var string, record: FQRecordPtr, strip = false, fill = -1) =
   dst.add('@')
   dst.appendPtr(record.name, record.nameLen)
-  if record.commentLen > 0:
+  if not strip and record.commentLen > 0:
     dst.add(' ')
     dst.appendPtr(record.comment, record.commentLen)
   dst.add('\n')
   dst.appendPtr(record.sequence, record.sequenceLen)
   dst.add("\n+\n")
   dst.appendPtr(record.quality, record.qualityLen)
+  dst.appendQualityOrFill(record.qualityLen, record.sequenceLen, fill)
   dst.add('\n')
 
-proc appendFastaRecord(dst: var string, record: FQRecordPtr, width: int) =
+proc appendFastaRecord(dst: var string, record: FQRecordPtr, width: int, strip = false) =
   dst.add('>')
   dst.appendPtr(record.name, record.nameLen)
-  if record.commentLen > 0:
+  if not strip and record.commentLen > 0:
     dst.add(' ')
     dst.appendPtr(record.comment, record.commentLen)
   dst.add('\n')
   appendWrappedSequencePtr(dst, record.sequence, record.sequenceLen, width)
 
-proc appendFastaRecord(dst: var string, record: FQRecord, width: int) =
+proc appendFastaRecord(dst: var string, record: FQRecord, width: int, strip = false) =
   dst.add('>')
   dst.add(record.name)
-  if record.comment.len > 0:
+  if not strip and record.comment.len > 0:
     dst.add(' ')
     dst.add(record.comment)
   dst.add('\n')
   appendWrappedSequence(dst, record.sequence, width)
 
-proc validateRecord(w: FastxWriter, record: FQRecord) =
+proc validateRecord(w: FastxWriter, record: FQRecord, format: FastxFormat) =
   if record.name.len == 0:
     raise newException(ValueError, "Record name cannot be empty")
 
-  case w.format
+  case format
   of fxfFastq:
     if record.quality.len == 0:
+      if w.fillQuality >= 0:
+        return
       raise newException(ValueError, "FASTQ output requires a non-empty quality string")
     if record.quality.len != record.sequence.len:
       raise newException(ValueError, "FASTQ quality length must match sequence length")
   of fxfFasta:
     discard
 
-proc validateRecord(w: FastxWriter, record: FQRecordPtr) =
+proc validateRecord(w: FastxWriter, record: FQRecordPtr, format: FastxFormat) =
   if record.nameLen == 0:
     raise newException(ValueError, "Record name cannot be empty")
 
-  case w.format
+  case format
   of fxfFastq:
     if record.qualityLen == 0:
+      if w.fillQuality >= 0:
+        return
       raise newException(ValueError, "FASTQ output requires a non-empty quality string")
     if record.qualityLen != record.sequenceLen:
       raise newException(ValueError, "FASTQ quality length must match sequence length")
   of fxfFasta:
     discard
+
+proc writeRecordImpl[T: FQRecord | FQRecordPtr](w: var FastxWriter, record: T,
+    format: FastxFormat) {.inline.} =
+  ensureOpen(w)
+  validateRecord(w, record, format)
+  case format
+  of fxfFastq:
+    appendFastqRecord(w.outputBuffer, record, w.stripComments, w.fillQuality)
+  of fxfFasta:
+    appendFastaRecord(w.outputBuffer, record, w.fastaWidth, w.stripComments)
+  maybeFlushBuffer(w)
+
+proc writeRecord*(w: var FastxWriter, record: FQRecord, format: FastxFormat) =
+  ## Write one record in an explicit `format`, overriding `w.format` for this
+  ## call only (the writer is not mutated). Useful for mixed FASTA/FASTQ output.
+  ## Note: mutating `w.format` directly between calls is also supported.
+  writeRecordImpl(w, record, format)
+
+proc writeRecord*(w: var FastxWriter, record: FQRecordPtr, format: FastxFormat) =
+  ## Pointer-based counterpart of `writeRecord(w, FQRecord, format)`.
+  writeRecordImpl(w, record, format)
 
 proc writeRecord*(w: var FastxWriter, record: FQRecord) =
   ## Append one record to the writer.
@@ -275,16 +313,7 @@ proc writeRecord*(w: var FastxWriter, record: FQRecord) =
   ## Raises:
   ##   IOError: If the writer is closed or I/O fails
   ##   ValueError: If record validation fails for selected format
-  ensureOpen(w)
-  validateRecord(w, record)
-
-  case w.format
-  of fxfFastq:
-    appendFastqRecord(w.outputBuffer, record)
-  of fxfFasta:
-    appendFastaRecord(w.outputBuffer, record, w.fastaWidth)
-
-  maybeFlushBuffer(w)
+  writeRecord(w, record, w.format)
 
 proc writeRecord*(
     w: var FastxWriter,
@@ -321,16 +350,7 @@ proc writeRecord*(w: var FastxWriter, record: FQRecordPtr) =
   ## Raises:
   ##   IOError: If the writer is closed or I/O fails
   ##   ValueError: If record validation fails for selected format
-  ensureOpen(w)
-  validateRecord(w, record)
-
-  case w.format
-  of fxfFastq:
-    appendFastqRecord(w.outputBuffer, record)
-  of fxfFasta:
-    appendFastaRecord(w.outputBuffer, record, w.fastaWidth)
-
-  maybeFlushBuffer(w)
+  writeRecord(w, record, w.format)
 
 proc close*(w: var FastxWriter) =
   ## Flush and close the writer stream.
@@ -420,7 +440,9 @@ proc fastxWriter*(
     bufferSize: int = DefaultBufferSize,
     compressionLevel: int = DefaultCompressionLevel,
     compressionThreads: int = 1,
-    fastaWidth: int = DefaultFastaWidth
+    fastaWidth: int = DefaultFastaWidth,
+    stripComments: bool = false,
+    fillQuality: int = -1
   ): FastxWriter =
   ## Create and open a configured FASTA/FASTQ writer.
   ##
@@ -434,7 +456,15 @@ proc fastxWriter*(
   ##     If `> 1`, the writer attempts to use `pigz` for file destinations and
   ##     gracefully falls back to built-in gzfast compression when `pigz` is not
   ##     available or cannot be started.
-  ##   fastaWidth: FASTA sequence line width (used only in FASTA mode)
+  ##   fastaWidth: FASTA sequence line width (FASTA mode only); 0 = no wrapping
+  ##   stripComments: Omit header comments from every written record (no copy)
+  ##   fillQuality: Phred score (0..93) used to synthesize qualities when a
+  ##     record without quality is written as FASTQ; -1 (default) disables this
+  ##     and such records raise `ValueError`
+  ##
+  ## Thread safety:
+  ##   A `FastxWriter` is NOT thread-safe. Do not share one instance across
+  ##   threads; have workers return records/strings and write from one thread.
   ##
   ## Returns:
   ##   Initialized `FastxWriter`
@@ -448,8 +478,10 @@ proc fastxWriter*(
     raise newException(ValueError, "compressionLevel must be between 0 and 9")
   if compressionThreads <= 0:
     raise newException(ValueError, "compressionThreads must be > 0")
-  if format == fxfFasta and fastaWidth <= 0:
-    raise newException(ValueError, "fastaWidth must be > 0 in FASTA mode")
+  if fastaWidth < 0:
+    raise newException(ValueError, "fastaWidth must be >= 0 (0 = no wrapping)")
+  if fillQuality < -1 or fillQuality > 93:
+    raise newException(ValueError, "fillQuality must be -1 (off) or 0..93")
 
   result.format = format
   result.compression = compression
@@ -458,6 +490,8 @@ proc fastxWriter*(
   result.compressionLevel = compressionLevel
   result.compressionThreads = compressionThreads
   result.fastaWidth = fastaWidth
+  result.stripComments = stripComments
+  result.fillQuality = fillQuality
   result.outputBuffer = newStringOfCap(min(bufferSize, 128 * 1024))
 
   if compression:
@@ -506,6 +540,8 @@ proc pairedFastxWriter*(
     compressionLevel: int = DefaultCompressionLevel,
     compressionThreads: int = 1,
     fastaWidth: int = DefaultFastaWidth,
+    stripComments: bool = false,
+    fillQuality: int = -1,
     checkNames: bool = false
   ): PairedFastxWriter =
   ## Open split paired output. Each mate uses the same format/compression.
@@ -524,10 +560,10 @@ proc pairedFastxWriter*(
         sameFile(destination1.path, destination2.path):
       raise newException(ValueError, "Split paired output destinations refer to the same file")
   result.first = fastxWriter(format, compression, destination1, bufferSize,
-    compressionLevel, compressionThreads, fastaWidth)
+    compressionLevel, compressionThreads, fastaWidth, stripComments, fillQuality)
   try:
     result.second = fastxWriter(format, compression, destination2, bufferSize,
-      compressionLevel, compressionThreads, fastaWidth)
+      compressionLevel, compressionThreads, fastaWidth, stripComments, fillQuality)
   except CatchableError:
     try:
       result.first.close()
@@ -546,12 +582,14 @@ proc interleavedFastxWriter*(
     compressionLevel: int = DefaultCompressionLevel,
     compressionThreads: int = 1,
     fastaWidth: int = DefaultFastaWidth,
+    stripComments: bool = false,
+    fillQuality: int = -1,
     checkNames: bool = false
   ): PairedFastxWriter =
   ## Open one output stream, writing each pair in R1/R2 order.
   ## Pointer fields are consumed immediately by writePair, before it returns.
   result.first = fastxWriter(format, compression, destination, bufferSize,
-    compressionLevel, compressionThreads, fastaWidth)
+    compressionLevel, compressionThreads, fastaWidth, stripComments, fillQuality)
   result.layout = fxpInterleaved
   result.checkNames = checkNames
   result.open = true
@@ -565,13 +603,13 @@ proc checkPairNames(w: PairedFastxWriter, name1, name2: string) =
     raise newException(ValueError, "Pair name mismatch: '" & name1 & "' != '" & name2 & "'")
 
 proc validatePair(w: PairedFastxWriter, pair: FQPair) =
-  w.first.validateRecord(pair.read1)
-  w.first.validateRecord(pair.read2)
+  w.first.validateRecord(pair.read1, w.first.format)
+  w.first.validateRecord(pair.read2, w.first.format)
   w.checkPairNames(pair.read1.name, pair.read2.name)
 
 proc validatePair(w: PairedFastxWriter, pair: FQPairPtr) =
-  w.first.validateRecord(pair.read1)
-  w.first.validateRecord(pair.read2)
+  w.first.validateRecord(pair.read1, w.first.format)
+  w.first.validateRecord(pair.read2, w.first.format)
   if w.checkNames:
     # Cached lengths exclude the terminating NUL.
     var name1 = newString(pair.read1.nameLen)
