@@ -621,6 +621,21 @@ proc `$`*(rec: FQRecord): string =
 ##
 ## Returns:
 ##   Formatted FASTA/FASTQ string
+proc toRecord*(rec: FQRecordPtr): FQRecord =
+  ## Copy a volatile pointer record into an owned `FQRecord`.
+  ##
+  ## `FQRecordPtr` fields point into the reader's buffer and are overwritten on
+  ## the next iteration. Call `toRecord` before storing a record or handing it
+  ## to another thread (e.g. batch dispatch to parallel workers).
+  template cp(p: ptr char, n: int): string =
+    (if p.isNil or n <= 0: "" else:
+      (var t = newString(n); copyMem(t[0].addr, p, n); t))
+  result.name = cp(rec.name, rec.nameLen)
+  result.comment = cp(rec.comment, rec.commentLen)
+  result.sequence = cp(rec.sequence, rec.sequenceLen)
+  result.quality = cp(rec.quality, rec.qualityLen)
+  result.status = rec.sequenceLen
+
 proc `$`*(rec: FQRecordPtr): string =
   let nameStr = cstrOrEmpty(rec.name)
   let commentStr = cstrOrEmpty(rec.comment)
